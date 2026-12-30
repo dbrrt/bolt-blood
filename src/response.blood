@@ -1,0 +1,250 @@
+/// What a handler fills in, and how it goes on the wire. One `Response` serves every request of a
+/// worker, so its buffers are allocated once.
+namespace bolt.response
+
+/// Headers a handler may set.
+pub const MAX_HEADERS: u64 = 32
+
+pub const CONTINUE_100: str = "HTTP/1.1 100 Continue\r\n\r\n"
+pub const BAD_REQUEST_400: str = "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+pub const NOT_ALLOWED_405: str = "HTTP/1.1 405 Method Not Allowed\r\nallow: GET, HEAD, POST\r\ncontent-length: 0\r\n\r\n"
+pub const NOT_ALLOWED_CLOSE_405: str = "HTTP/1.1 405 Method Not Allowed\r\nallow: GET, HEAD, POST\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+pub const TOO_LARGE_413: str = "HTTP/1.1 413 Payload Too Large\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+pub const EXPECTATION_417: str = "HTTP/1.1 417 Expectation Failed\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+pub const HEADERS_431: str = "HTTP/1.1 431 Request Header Fields Too Large\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+
+/// Why a header was not set.
+@derive(Copy, Eq)
+pub enum HeaderError {
+    TooMany
+    /// A name that is not a token, or a value with a control byte, which could end the header
+    /// early and start another.
+    Invalid
+}
+
+pub struct Response {
+    status: u16,
+    body: std.bytes.Bytes,
+    /// Close the connection after this response.
+    close: bool,
+    /// `name: value\r\n` for each header set.
+    priv fields: std.bytes.Bytes,
+    priv field_count: u64,
+    /// Where each chunk of `body` ends, when the body was written with `chunk`.
+    priv chunks: Vec<u64>,
+    priv chunked: bool,
+}
+
+pub fn Response.new() -> Response {
+    Response {
+        status: 200,
+        body: std.bytes.Bytes.with_capacity(1024),
+        close: false,
+        fields: std.bytes.Bytes.with_capacity(1024),
+        field_count: 0,
+        chunks: Vec.new(),
+        chunked: false,
+    }
+}
+
+/// Ready for the next request, keeping the buffers.
+pub fn Response.reset(mut r: Response) {
+    r.status = 200
+    r.body.clear()
+    r.close = false
+    r.fields.clear()
+    r.field_count = 0
+    r.chunks.clear()
+    r.chunked = false
+}
+
+/// Adds a header. The name is sent in lowercase.
+pub fn Response.set_header(mut r: Response, name: [u8], value: [u8]) fails { HeaderError } {
+    if r.field_count == MAX_HEADERS { fail HeaderError.TooMany }
+    if !bolt.parse.is_token(name) { fail HeaderError.Invalid }
+    for i in 0..value.len {
+        if (value[i] < ' ' && value[i] != '\t') || value[i] == 127 { fail HeaderError.Invalid }
+    }
+    for i in 0..name.len { r.fields.push_byte(bolt.parse.lower(name[i])) }
+    r.fields.push_str(": ")
+    r.fields.push_bytes(value)
+    r.fields.push_str("\r\n")
+    r.field_count = r.field_count + 1
+}
+
+pub fn Response.text(mut r: Response, body: [u8]) {
+    r.set_header(b"content-type", b"text/plain; charset=utf-8") ?? ()
+    r.body.push_bytes(body)
+}
+
+pub fn Response.json(mut r: Response, body: [u8]) {
+    r.set_header(b"content-type", b"application/json") ?? ()
+    r.body.push_bytes(body)
+}
+
+pub fn Response.html(mut r: Response, body: [u8]) {
+    r.set_header(b"content-type", b"text/html; charset=utf-8") ?? ()
+    r.body.push_bytes(body)
+}
+
+pub fn Response.not_found(mut r: Response) {
+    r.status = 404
+    r.text(b"not found\n")
+}
+
+/// Appends one chunk to the body, which is then sent with `transfer-encoding: chunked`. An empty
+/// chunk would end the body, so it is skipped.
+pub fn Response.chunk(mut r: Response, bytes: [u8]) {
+    r.chunked = true
+    if bytes.len == 0 { return }
+    r.body.push_bytes(bytes)
+    r.chunks.push(r.body.len())
+}
+
+/// The status line for `code`, or `.None` for a code this server does not send.
+pub fn status_line(code: u16) -> Option<str> {
+    let reason = match code {
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        206 => "Partial Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        406 => "Not Acceptable",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        411 => "Length Required",
+        412 => "Precondition Failed",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        416 => "Range Not Satisfiable",
+        417 => "Expectation Failed",
+        422 => "Unprocessable Content",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => return .None,
+    }
+    .Some("HTTP/1.1 ${code} ${reason}\r\n")
+}
+
+/// Appends `r` to `out`. Returns `false`, with nothing appended, for a status it can't name.
+/// `is_head` leaves the body out but keeps its length. `can_chunk` is false for HTTP/1.0, where
+/// a chunked body is sent with its length instead.
+pub fn Response.write(r: Response, is_head: bool, keep_alive: bool, can_chunk: bool, mut out: std.bytes.Bytes) -> bool {
+    if r.status == 200 {
+        out.push_str("HTTP/1.1 200 OK\r\n")
+    } else {
+        let .Some(line) = status_line(r.status) else { return false }
+        out.push_str(line)
+    }
+    out.push_bytes(r.fields.view_of())
+    // 204 and 304 have no body, so they say nothing about its length (RFC 9110, 8.6).
+    let bodiless = r.status == 204 || r.status == 304
+    let chunked = r.chunked && can_chunk
+    if bodiless {
+    } else if chunked {
+        out.push_str("transfer-encoding: chunked\r\n")
+    } else {
+        out.push_str("content-length: ")
+        out.push_u64(r.body.len())
+        out.push_str("\r\n")
+    }
+    if !keep_alive || r.close { out.push_str("connection: close\r\n") }
+    out.push_str("\r\n")
+    if is_head || bodiless { return true }
+    if chunked {
+        let from: u64 = 0
+        for i in 0..r.chunks.len() {
+            let to = r.chunks[i]
+            push_hex(mut out, to - from)
+            out.push_str("\r\n")
+            out.push_bytes(r.body.view_range(from, to))
+            out.push_str("\r\n")
+            from = to
+        }
+        out.push_str("0\r\n\r\n")
+    } else {
+        out.push_bytes(r.body.view_of())
+    }
+    true
+}
+
+/// `n` in lowercase hex without leading zeros.
+priv fn push_hex(mut out: std.bytes.Bytes, n: u64) {
+    let digits = b"0123456789abcdef"
+    let shift: u64 = 60
+    while shift > 0 && (n >> shift) == 0 { shift = shift - 4 }
+    while true {
+        out.push_byte(digits[(n >> shift) & 15])
+        if shift == 0 { return }
+        shift = shift - 4
+    }
+}
+
+priv fn wire(r: Response, is_head: bool, keep_alive: bool, can_chunk: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    assert r.write(is_head, keep_alive, can_chunk, mut out)
+    out
+}
+
+test "headers come first, then the framing" {
+    let r = Response.new()
+    r.set_header(b"X-One", b"1") ?? ()
+    r.text(b"hi")
+    let out = wire(r, false, true, true)
+    assert std.bytes.eq(out.view_of(), b"HTTP/1.1 200 OK\r\nx-one: 1\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: 2\r\n\r\nhi")
+}
+
+test "HEAD keeps the length and drops the body" {
+    let r = Response.new()
+    r.status = 404
+    r.body.push_str("gone")
+    let out = wire(r, true, false, true)
+    assert std.bytes.eq(out.view_of(), b"HTTP/1.1 404 Not Found\r\ncontent-length: 4\r\nconnection: close\r\n\r\n")
+}
+
+test "chunks are framed, and HTTP/1.0 gets a length" {
+    let r = Response.new()
+    r.chunk(b"Hello, World! 123")
+    r.chunk(b"")
+    r.chunk(b"ab")
+    let framed = wire(r, false, true, true)
+    assert std.bytes.eq(framed.view_of(), b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n11\r\nHello, World! 123\r\n2\r\nab\r\n0\r\n\r\n")
+    let plain = wire(r, false, true, false)
+    assert std.bytes.eq(plain.view_of(), b"HTTP/1.1 200 OK\r\ncontent-length: 19\r\n\r\nHello, World! 123ab")
+}
+
+test "a header can't smuggle another" {
+    let r = Response.new()
+    let split = try { r.set_header(b"x", b"1\r\nset-cookie: a")?; false } catch { e => e == HeaderError.Invalid }
+    assert split
+    let named = try { r.set_header(b"x y", b"1")?; false } catch { e => e == HeaderError.Invalid }
+    assert named
+    for _ in 0..MAX_HEADERS { r.set_header(b"x", b"1") ?? () }
+    let full = try { r.set_header(b"x", b"1")?; false } catch { e => e == HeaderError.TooMany }
+    assert full
+}
+
+test "an unknown status is not sent" {
+    let r = Response.new()
+    r.status = 299
+    let out = std.bytes.Bytes.new()
+    assert !r.write(false, true, true, mut out)
+    assert out.len() == 0
+}

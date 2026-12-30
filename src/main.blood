@@ -1,0 +1,65 @@
+/// The `bolt` command: serves the benchmark endpoints.
+namespace bolt
+
+priv const USAGE: str = "usage: bolt [--address 127.0.0.1] [--port 8080] [--workers N]"
+
+priv struct Options { address: str, port: u64, workers: u64 }
+
+/// The command line as options, or `.None` when it is not understood.
+priv fn parse_args(args: Vec<str>) -> Option<Options> {
+    let o = Options { address: "127.0.0.1", port: 8080, workers: 0 }
+    let i: u64 = 0
+    while i < args.len() {
+        if i + 1 == args.len() { return .None }
+        let value = args[i + 1].clone()
+        if args[i] == "--address" {
+            o.address = value
+        } else if args[i] == "--port" || args[i] == "--workers" {
+            let n = try { std.num.parse_u64(value)? } catch { std.Malformed { .. } => return .None, std.Overflow {} => return .None }
+            if args[i] == "--port" {
+                if n == 0 || n > 65535 { return .None }
+                o.port = n
+            } else {
+                if n > 200 { return .None }
+                o.workers = n
+            }
+        } else {
+            return .None
+        }
+        i = i + 2
+    }
+    .Some(o)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.os.Libc } {
+    let .Some(o) = parse_args(std.os.args()) else {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    let addr = try { std.sys.SocketAddr.parse_ip(o.address, o.port.to_u16())? } catch {
+        _ => {
+            std.sys.Stdio.eprintln("bolt: not an IP address: ${o.address}")
+            return 2
+        },
+    }
+    std.sys.Stdio.eprintln("listening on http://${o.address}:${o.port}")
+    provide { std.tasks.PoolTasks } {
+        try {
+            bolt.server.serve(addr, bolt.conn.Limits { workers: o.workers }, bolt.benchmark.app)?
+        } catch {
+            err => std.sys.Stdio.eprintln("bolt: can't serve: ${err.kind}"),
+        }
+    }
+    1
+}
+
+test "arguments" {
+    let args: Vec<str> = Vec.new()
+    for a in ["--port", "9000", "--workers", "2"] { args.push(a.clone()) }
+    let .Some(o) = parse_args(args) else { assert false; return }
+    assert o.port == 9000
+    assert o.workers == 2
+    assert o.address == "127.0.0.1"
+    args.push("--port")
+    assert parse_args(args) is .None
+}

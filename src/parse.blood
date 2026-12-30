@@ -1,0 +1,482 @@
+/// HTTP/1.x request heads and chunked bodies. Nothing here owns request bytes: a `Head` holds
+/// spans into the buffer it was parsed from, and its header list is reused between requests.
+namespace bolt.parse
+
+pub const DEFAULT_MAX_HEAD: u64 = 8192
+pub const DEFAULT_MAX_BODY: u64 = 1048576
+
+/// Header fields kept per request. Later ones are still checked, but not stored.
+pub const MAX_HEADERS: u64 = 64
+
+@derive(Copy, Eq)
+pub enum Method { Get, Head, Post, Put, Delete, Options, Patch }
+
+@derive(Copy, Eq)
+pub enum Version { Http10, Http11 }
+
+/// Why a request is refused, and so which status answers it.
+@derive(Copy, Eq)
+pub enum Reject {
+    /// 400 and close.
+    BadRequest
+    /// 405. The connection stays open when `Head.keep_alive` is set.
+    MethodNotAllowed
+    /// 413 and close.
+    PayloadTooLarge
+    /// 417 and close.
+    ExpectationFailed
+    /// 431 and close.
+    HeadersTooLarge
+    /// Close without an answer: an HTTP/2 preface, which this server does not speak.
+    Silent
+}
+
+@derive(Copy, Eq)
+pub enum BodyKind {
+    Empty
+    Length(u64)
+    Chunked
+}
+
+@derive(Copy)
+pub struct Header { name: std.bytes.Span, value: std.bytes.Span }
+
+pub struct Head {
+    method: Method,
+    version: Version,
+    target: std.bytes.Span,
+    body: BodyKind,
+    keep_alive: bool,
+    expect_continue: bool,
+    /// Bytes up to and including the blank line.
+    len: u64,
+    headers: Vec<Header>,
+}
+
+@derive(Copy, Eq)
+pub enum Outcome {
+    Incomplete
+    Parsed
+    Refused(Reject)
+}
+
+@derive(Copy, Eq)
+pub enum ChunkOutcome {
+    Incomplete
+    /// `consumed` bytes of input made the whole body; `trailers` are the trailer lines in it.
+    Complete { consumed: u64, trailers: std.bytes.Span }
+    Refused(Reject)
+}
+
+pub fn Head.new() -> Head {
+    Head {
+        method: .Get,
+        version: .Http11,
+        target: std.bytes.Span { off: 0, len: 0 },
+        body: .Empty,
+        keep_alive: true,
+        expect_continue: false,
+        len: 0,
+        headers: Vec.with_capacity(MAX_HEADERS),
+    }
+}
+
+/// `buf[from..to]` as a span.
+@inline
+pub fn span(from: u64, to: u64) -> std.bytes.Span {
+    std.bytes.Span { off: from.to_u32(), len: (to - from).to_u32() }
+}
+
+/// The bytes `s` names in `buf`.
+@inline
+pub fn at(buf: [u8], s: std.bytes.Span) -> [u8] {
+    buf[s.off.to_u64()..s.off.to_u64() + s.len.to_u64()]
+}
+
+/// One bit for each token character (RFC 9110, 5.6.2) from `base` to `base + 63`.
+priv fn token_mask(base: u8) -> u64 {
+    let marks = b"!#$%&'*+-.^_`|~"
+    let mask: u64 = 0
+    for i in 0..64 {
+        let c = base + i.to_u8()
+        let alnum = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+        let hit = alnum
+        for k in 0..marks.len {
+            if marks[k] == c { hit = true }
+        }
+        if hit { mask = mask | (1u64 << i) }
+    }
+    mask
+}
+
+priv const TOKEN_LOW: u64 = token_mask(0)
+priv const TOKEN_HIGH: u64 = token_mask(64)
+
+@inline
+pub fn is_token_char(c: u8) -> bool {
+    if c < 64 {
+        (TOKEN_LOW >> c.to_u64()) & 1 == 1
+    } else if c < 128 {
+        (TOKEN_HIGH >> (c.to_u64() - 64)) & 1 == 1
+    } else {
+        false
+    }
+}
+
+pub fn is_token(text: [u8]) -> bool {
+    for i in 0..text.len {
+        if !is_token_char(text[i]) { return false }
+    }
+    text.len > 0
+}
+
+@inline
+pub fn lower(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+/// Whether `text` is `want` without regard to ASCII case. `want` is lowercase.
+pub fn is_word(text: [u8], want: [u8]) -> bool {
+    if text.len != want.len { return false }
+    for i in 0..text.len {
+        if lower(text[i]) != want[i] { return false }
+    }
+    true
+}
+
+/// Whether the comma list `text` holds the lowercase word `want`.
+pub fn list_has(text: [u8], want: [u8]) -> bool {
+    loop (from: u64 = 0) {
+        let comma = std.bytes.find_byte(text, from, text.len, ',')
+        if is_word(at(text, trim(text, from, comma)), want) { break true }
+        if comma == text.len { break false }
+        continue(comma + 1)
+    }
+}
+
+/// `text[from..to]` without spaces and tabs at either end.
+@inline
+pub fn trim(text: [u8], from: u64, to: u64) -> std.bytes.Span {
+    let a = from
+    let b = to
+    while a < b && (text[a] == ' ' || text[a] == '\t') { a = a + 1 }
+    while b > a && (text[b - 1] == ' ' || text[b - 1] == '\t') { b = b - 1 }
+    span(a, b)
+}
+
+/// The method `text` spells, or `.None` for one this server does not take. `extended` adds PUT,
+/// DELETE, OPTIONS and PATCH.
+pub fn method_of(text: [u8], extended: bool) -> Option<Method> {
+    if std.bytes.eq(text, b"GET") { return .Some(.Get) }
+    if std.bytes.eq(text, b"POST") { return .Some(.Post) }
+    if std.bytes.eq(text, b"HEAD") { return .Some(.Head) }
+    if extended {
+        if std.bytes.eq(text, b"PUT") { return .Some(.Put) }
+        if std.bytes.eq(text, b"DELETE") { return .Some(.Delete) }
+        if std.bytes.eq(text, b"OPTIONS") { return .Some(.Options) }
+        if std.bytes.eq(text, b"PATCH") { return .Some(.Patch) }
+    }
+    .None
+}
+
+/// `text` as a Content-Length. `.None` when it is not all digits; saturates far above any limit.
+priv fn decimal(text: [u8]) -> Option<u64> {
+    if text.len == 0 { return .None }
+    let n: u64 = 0
+    for i in 0..text.len {
+        let c = text[i]
+        if c < '0' || c > '9' { return .None }
+        if n < 1000000000000000 { n = n * 10 + (c - '0').to_u64() }
+    }
+    .Some(n)
+}
+
+/// Whether every byte of a Host value is printable and it has at least one.
+priv fn is_host(text: [u8]) -> bool {
+    for i in 0..text.len {
+        if text[i] <= ' ' { return false }
+    }
+    text.len > 0
+}
+
+/// `GET <target> HTTP/1.1` with a `Host` header and no other: what most clients of a benchmark
+/// send. Fills `head` and returns `true`, or leaves the request to the general parser.
+priv fn parse_simple_get(buf: [u8], end: u64, mut head: Head) -> bool {
+    if end < 26 || end > 128 || !std.bytes.starts_with(buf, b"GET /") { return false }
+    let line = std.bytes.find_byte(buf, 5, end, '\r')
+    if line < 14 || line + 8 >= end { return false }
+    let target_end = line - 9
+    if target_end < 5 || !std.bytes.eq(buf[target_end..line + 2], b" HTTP/1.1\r\n") { return false }
+    for i in 5..target_end {
+        if buf[i] <= ' ' { return false }
+    }
+    let name = line + 2
+    if lower(buf[name]) != 'h' || !std.bytes.eq(buf[name + 1..name + 5], b"ost:") { return false }
+    let stop = std.bytes.find_byte(buf, name + 5, end, '\r')
+    if stop + 4 != end { return false }
+    let value = trim(buf, name + 5, stop)
+    if !is_host(at(buf, value)) { return false }
+    head.method = .Get
+    head.version = .Http11
+    head.target = span(4, target_end)
+    head.body = .Empty
+    head.keep_alive = true
+    head.expect_continue = false
+    head.len = end
+    head.headers.clear()
+    head.headers.push(Header { name: span(name, name + 4), value: value })
+    true
+}
+
+/// Parses the request head at the start of `buf` into `head`. After `.Refused(.MethodNotAllowed)`
+/// `head.len` and `head.keep_alive` are set too, so the caller can go on with the next request.
+pub fn parse_head(buf: [u8], max_head: u64, max_body: u64, extended: bool, mut head: Head) -> Outcome {
+    let window = std.num.min(buf.len, max_head)
+    let blank = std.bytes.find(buf, 0, window, b"\r\n\r\n")
+    if blank == window {
+        if buf.len >= max_head { return .Refused(.HeadersTooLarge) }
+        if std.bytes.starts_with(buf, b"PRI * ") { return .Refused(.Silent) }
+        return .Incomplete
+    }
+    let end = blank + 4
+    if parse_simple_get(buf, end, mut head) { return .Parsed }
+    parse_general(buf, end, max_body, extended, mut head)
+}
+
+priv fn parse_general(buf: [u8], end: u64, max_body: u64, extended: bool, mut head: Head) -> Outcome {
+    if std.bytes.find_byte(buf, 0, end, 0) != end { return .Refused(.BadRequest) }
+
+    let line = std.bytes.find(buf, 0, end, b"\r\n")
+    let sp1 = std.bytes.find_byte(buf, 0, line, ' ')
+    if sp1 == line || sp1 == 0 { return .Refused(.BadRequest) }
+    let sp2 = std.bytes.find_byte(buf, sp1 + 1, line, ' ')
+    if sp2 == line { return .Refused(.BadRequest) }
+    if sp2 == sp1 + 1 || buf[sp1 + 1] != '/' {
+        if std.bytes.starts_with(buf, b"PRI * ") { return .Refused(.Silent) }
+        return .Refused(.BadRequest)
+    }
+    let version_text = buf[sp2 + 1..line]
+    if std.bytes.eq(version_text, b"HTTP/1.1") {
+        head.version = .Http11
+    } else if std.bytes.eq(version_text, b"HTTP/1.0") {
+        head.version = .Http10
+    } else {
+        return .Refused(.BadRequest)
+    }
+
+    let method = method_of(buf[0..sp1], extended)
+    if method is .None && !is_token(buf[0..sp1]) { return .Refused(.BadRequest) }
+
+    head.target = span(sp1 + 1, sp2)
+    head.len = end
+    head.expect_continue = false
+    head.headers.clear()
+
+    let saw_host = false
+    let saw_close = false
+    let chunked = false
+    let length: Option<u64> = .None
+
+    let from = line + 2
+    while from + 2 < end {
+        let stop = std.bytes.find(buf, from, end, b"\r\n")
+        // A line that starts with a space continues the one before it (obs-fold).
+        if buf[from] == ' ' || buf[from] == '\t' { return .Refused(.BadRequest) }
+        let colon = std.bytes.find_byte(buf, from, stop, ':')
+        if colon == stop || !is_token(buf[from..colon]) { return .Refused(.BadRequest) }
+        let name = buf[from..colon]
+        let value_span = trim(buf, colon + 1, stop)
+        let value = at(buf, value_span)
+        if head.headers.len() < MAX_HEADERS {
+            head.headers.push(Header { name: span(from, colon), value: value_span })
+        }
+        if is_word(name, b"host") {
+            if !is_host(value) { return .Refused(.BadRequest) }
+            saw_host = true
+        } else if is_word(name, b"connection") {
+            if list_has(value, b"close") { saw_close = true }
+        } else if is_word(name, b"expect") {
+            if !is_word(value, b"100-continue") { return .Refused(.ExpectationFailed) }
+            head.expect_continue = true
+        } else if is_word(name, b"transfer-encoding") {
+            if chunked || !is_word(value, b"chunked") { return .Refused(.BadRequest) }
+            chunked = true
+        } else if is_word(name, b"content-length") {
+            let .Some(n) = decimal(value) else { return .Refused(.BadRequest) }
+            if length is .Some(before) {
+                if before != n { return .Refused(.BadRequest) }
+            }
+            length = .Some(n)
+        }
+        from = stop + 2
+    }
+
+    if head.version == .Http11 && !saw_host { return .Refused(.BadRequest) }
+    // Both framings at once is how a request is smuggled past a proxy.
+    if chunked && length is .Some(_) { return .Refused(.BadRequest) }
+
+    head.body = .Empty
+    if chunked {
+        head.body = .Chunked
+    } else if length is .Some(n) {
+        if n > max_body { return .Refused(.PayloadTooLarge) }
+        if n > 0 { head.body = .Length(n) }
+    }
+    head.keep_alive = head.version == .Http11 && !saw_close
+
+    match method {
+        .Some(m) => {
+            head.method = m
+            .Parsed
+        },
+        .None => {
+            // The next request can only be found when this one has no body.
+            head.keep_alive = head.keep_alive && head.body == .Empty
+            .Refused(.MethodNotAllowed)
+        },
+    }
+}
+
+/// The value of hex digit `c`, or 16.
+@inline
+priv fn hex(c: u8) -> u64 {
+    if c >= '0' && c <= '9' {
+        (c - '0').to_u64()
+    } else if lower(c) >= 'a' && lower(c) <= 'f' {
+        (lower(c) - 'a').to_u64() + 10
+    } else {
+        16
+    }
+}
+
+/// Decodes the chunked body at `src[from..]` into `out`, replacing what it held. A body still
+/// arriving is decoded again from its start on the next call. `trailers` is a span of `src`.
+pub fn decode_chunked(src: [u8], from: u64, max_body: u64, mut out: std.bytes.Bytes) -> ChunkOutcome {
+    out.clear()
+    let pos = from
+    while true {
+        let line = std.bytes.find(src, pos, src.len, b"\r\n")
+        if line == src.len { return .Incomplete }
+        let digits_end = std.bytes.find_byte(src, pos, line, ';')
+        if digits_end == pos { return .Refused(.BadRequest) }
+        let size: u64 = 0
+        for i in pos..digits_end {
+            let d = hex(src[i])
+            if d == 16 { return .Refused(.BadRequest) }
+            // Saturates: anything this large is over the limit whatever follows.
+            if size < 1099511627776 { size = size * 16 + d }
+        }
+        pos = line + 2
+        if size == 0 { return end_of_chunks(src, from, pos) }
+        if out.len() + size > max_body { return .Refused(.PayloadTooLarge) }
+        if pos + size + 2 > src.len { return .Incomplete }
+        if src[pos + size] != '\r' || src[pos + size + 1] != '\n' { return .Refused(.BadRequest) }
+        out.push_bytes(src[pos..pos + size])
+        pos = pos + size + 2
+    }
+    .Incomplete
+}
+
+/// The trailer lines from `first` to the blank line that ends the body begun at `from`.
+priv fn end_of_chunks(src: [u8], from: u64, first: u64) -> ChunkOutcome {
+    loop (pos: u64 = first) {
+        let line = std.bytes.find(src, pos, src.len, b"\r\n")
+        if line == src.len { break .Incomplete }
+        if line == pos {
+            break .Complete { consumed: pos + 2 - from, trailers: span(first, pos) }
+        }
+        let colon = std.bytes.find_byte(src, pos, line, ':')
+        if colon == line || !is_token(src[pos..colon]) { break .Refused(.BadRequest) }
+        continue(line + 2)
+    }
+}
+
+priv fn outcome(text: [u8]) -> Outcome {
+    let head = Head.new()
+    parse_head(text, DEFAULT_MAX_HEAD, DEFAULT_MAX_BODY, false, mut head)
+}
+
+test "a request with only a Host header" {
+    let text = b"GET /plaintext?x=1 HTTP/1.1\r\nHost: localhost\r\n\r\nNEXT"
+    let head = Head.new()
+    assert parse_head(text, 8192, 1024, false, mut head) == .Parsed
+    assert head.len == text.len - 4
+    assert std.bytes.eq(at(text, head.target), b"/plaintext?x=1")
+    assert head.headers.len() == 1
+    assert std.bytes.eq(at(text, head.headers[0].value), b"localhost")
+    assert head.keep_alive
+}
+
+test "the general parser reads headers and framing" {
+    let text = b"POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nX-A:  b \r\nConnection: x, Close\r\n\r\nhello"
+    let head = Head.new()
+    assert parse_head(text, 8192, 1024, false, mut head) == .Parsed
+    assert head.method == .Post
+    assert head.body == .Length(5)
+    assert head.headers.len() == 4
+    assert std.bytes.eq(at(text, head.headers[2].value), b"b")
+    assert !head.keep_alive
+}
+
+test "a head arrives in any number of pieces" {
+    let text = b"GET /a HTTP/1.1\r\nHost: localhost\r\nAccept: */*\r\n\r\n"
+    for i in 0..text.len { assert outcome(text[0..i]) == .Incomplete }
+    assert outcome(text) == .Parsed
+}
+
+test "smuggling and malformed heads are refused" {
+    assert outcome(b"GET / HTTP/1.1\r\nAccept: */*\r\n\r\n") == .Refused(.BadRequest)
+    assert outcome(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n") == .Refused(.BadRequest)
+    assert outcome(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: +1\r\n\r\n") == .Refused(.BadRequest)
+    assert outcome(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n") == .Refused(.BadRequest)
+    assert outcome(b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked\r\n\r\n") == .Refused(.BadRequest)
+    assert outcome(b"GET / HTTP/1.1\r\nHost: a\r\nX: 1\r\n folded\r\n\r\n") == .Refused(.BadRequest)
+    assert outcome(b"GET / HTTP/1.1\r\nHost : a\r\n\r\n") == .Refused(.BadRequest)
+    assert outcome(b"GET / HTTP/1.1\r\nHost: \r\n\r\n") == .Refused(.BadRequest)
+    assert outcome(b"GET / HTTP/1.1\r\nHost: a b\r\n\r\n") == .Refused(.BadRequest)
+    assert outcome(b"GET / HTTP/1.1\r\nHost: a\r\nX: \x00\r\n\r\n") == .Refused(.BadRequest)
+    assert outcome(b"GET / HTTP/2.0\r\nHost: a\r\n\r\n") == .Refused(.BadRequest)
+    assert outcome(b"GET http://a/ HTTP/1.1\r\nHost: a\r\n\r\n") == .Refused(.BadRequest)
+    assert outcome(b"G@T / HTTP/1.1\r\nHost: a\r\n\r\n") == .Refused(.BadRequest)
+    assert outcome(b"\r\n\r\n") == .Refused(.BadRequest)
+}
+
+test "each refusal has its own status" {
+    assert outcome(b"DELETE / HTTP/1.1\r\nHost: a\r\n\r\n") == .Refused(.MethodNotAllowed)
+    assert outcome(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1048577\r\n\r\n") == .Refused(.PayloadTooLarge)
+    assert outcome(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 99999999999999999999999\r\n\r\n") == .Refused(.PayloadTooLarge)
+    assert outcome(b"POST / HTTP/1.1\r\nHost: a\r\nExpect: tea\r\n\r\n") == .Refused(.ExpectationFailed)
+    assert outcome(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") == .Refused(.Silent)
+    let big = std.bytes.Bytes.new()
+    big.push_str("GET / HTTP/1.1\r\nHost: a\r\nX: ")
+    for _ in 0..9000 { big.push_byte('a') }
+    assert outcome(big.view_of()) == .Refused(.HeadersTooLarge)
+}
+
+test "extended methods are opt-in" {
+    let text = b"PATCH / HTTP/1.1\r\nHost: a\r\n\r\n"
+    let head = Head.new()
+    assert parse_head(text, 8192, 1024, true, mut head) == .Parsed
+    assert head.method == .Patch
+}
+
+test "a chunked body decodes and leaves the next request" {
+    let text = b"5\r\nHello\r\n8;ext=1\r\n, World!\r\n0\r\nx-sum: 1\r\n\r\nNEXT"
+    let out = std.bytes.Bytes.new()
+    let got = decode_chunked(text, 0, 1024, mut out)
+    assert std.bytes.eq(out.view_of(), b"Hello, World!")
+    let .Complete { consumed, trailers } = got else { assert false; return }
+    assert std.bytes.eq(text[consumed..text.len], b"NEXT")
+    assert std.bytes.eq(at(text, trailers), b"x-sum: 1\r\n")
+    for i in 0..consumed { assert decode_chunked(text[0..i], 0, 1024, mut out) == .Incomplete }
+}
+
+test "bad chunks are refused" {
+    let out = std.bytes.Bytes.new()
+    assert decode_chunked(b"\r\n", 0, 9, mut out) == .Refused(.BadRequest)
+    assert decode_chunked(b"5x\r\nHello\r\n", 0, 9, mut out) == .Refused(.BadRequest)
+    assert decode_chunked(b"2\r\nHello\r\n", 0, 9, mut out) == .Refused(.BadRequest)
+    assert decode_chunked(b"a\r\n", 0, 9, mut out) == .Refused(.PayloadTooLarge)
+    assert decode_chunked(b"ffffffffffffffffffffffff\r\n", 0, 9, mut out) == .Refused(.PayloadTooLarge)
+    assert decode_chunked(b"0\r\nbad\r\n\r\n", 0, 9, mut out) == .Refused(.BadRequest)
+}

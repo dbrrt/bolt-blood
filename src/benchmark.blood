@@ -1,0 +1,86 @@
+/// The two endpoints the load generator asks for, as Bolt's `benchmarkHandler` serves them.
+namespace bolt.benchmark
+
+pub const MESSAGE: str = "Hello, World!"
+
+pub const PLAINTEXT_WIRE: str = "HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: 13\r\n\r\nHello, World!"
+
+/// `text` at `from` as one little-endian word.
+priv fn word(text: [u8], from: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..8 { v = v | (text[from + i].to_u64() << (i * 8)) }
+    v
+}
+
+priv const PLAIN_0: u64 = word(b"GET /plaintext HTTP/1.1\r\n", 0)
+priv const PLAIN_1: u64 = word(b"GET /plaintext HTTP/1.1\r\n", 8)
+priv const PLAIN_2: u64 = word(b"GET /plaintext HTTP/1.1\r\n", 16)
+priv const DOC_0: u64 = word(b"GET /document HTTP/1.1\r\n", 0)
+priv const DOC_1: u64 = word(b"GET /document HTTP/1.1\r\n", 8)
+priv const DOC_2: u64 = word(b"GET /document HTTP/1.1\r\n", 16)
+
+/// `{"message":"Hello, World!"}`, written out anew for every request.
+pub fn push_document(mut out: std.bytes.Bytes) {
+    out.push_str("{\"message\":\"")
+    out.push_str(MESSAGE)
+    out.push_str("\"}")
+}
+
+pub fn handler(req: bolt.app.Request, mut resp: bolt.response.Response) {
+    let target = req.target()
+    if std.bytes.eq(target, b"/plaintext") {
+        resp.text(b"Hello, World!")
+    } else if std.bytes.eq(target, b"/document") {
+        resp.set_header(b"content-type", b"application/json") ?? ()
+        push_document(mut resp.body)
+    } else {
+        resp.not_found()
+    }
+}
+
+pub fn app() -> bolt.app.App {
+    let a = bolt.app.App.new()
+    a.fallback = .Some(handler)
+    a.fast_routes = true
+    a
+}
+
+/// Bytes of `Host: <value>\r\n\r\n` at `buf[from..]`, or 0 when anything else is there.
+@inline
+priv fn host_only(buf: [u8], from: u64) -> u64 {
+    if buf.len < from + 11 { return 0 }
+    if bolt.parse.lower(buf[from]) != 'h' || !std.bytes.eq(buf[from + 1..from + 6], b"ost: ") { return 0 }
+    let value = from + 6
+    let i = value
+    while i < buf.len && buf[i] > ' ' { i = i + 1 }
+    if i == value || i + 4 > buf.len || !std.bytes.eq(buf[i..i + 4], b"\r\n\r\n") { return 0 }
+    i + 4 - from
+}
+
+/// Answers a benchmark request at the start of `buf` into `out` without the parser. Returns the
+/// bytes it took, or 0 to leave the request to the parser.
+@inline
+pub fn answer_fast(buf: [u8], max_head: u64, mut body: std.bytes.Bytes, mut out: std.bytes.Bytes) -> u64 {
+    if buf.len < 32 { return 0 }
+    let w0 = std.bytes.load_u64_le(buf, 0)
+    let w1 = std.bytes.load_u64_le(buf, 8)
+    let w2 = std.bytes.load_u64_le(buf, 16)
+    if w0 == PLAIN_0 && w1 == PLAIN_1 && w2 == PLAIN_2 && buf[24] == '\n' {
+        let host = host_only(buf, 25)
+        if host == 0 || 25 + host > max_head { return 0 }
+        out.push_str(PLAINTEXT_WIRE)
+        return 25 + host
+    }
+    if w0 == DOC_0 && w1 == DOC_1 && w2 == DOC_2 {
+        let host = host_only(buf, 24)
+        if host == 0 || 24 + host > max_head { return 0 }
+        body.clear()
+        push_document(mut body)
+        out.push_str("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: ")
+        out.push_u64(body.len())
+        out.push_str("\r\n\r\n")
+        out.push_bytes(body.view_of())
+        return 24 + host
+    }
+    0
+}

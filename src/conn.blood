@@ -1,0 +1,319 @@
+/// One connection's bytes, and the loop that turns requests into responses. No sockets here, so
+/// the tests drive it with plain buffers.
+namespace bolt.conn
+
+pub const READ_BUFFER: u64 = 16384
+pub const WRITE_BUFFER: u64 = 16384
+
+/// Output that must fit before another handler runs, so a slow reader can't make a pipeline of
+/// requests pile up responses.
+priv const RESPONSE_RESERVE: u64 = 4096
+
+/// A buffer that grew past this for a large body is given back once it is empty.
+priv const KEEP_CAPACITY: u64 = 65536
+
+@derive(Copy)
+pub struct Limits {
+    max_head: u64 = bolt.parse.DEFAULT_MAX_HEAD,
+    max_body: u64 = bolt.parse.DEFAULT_MAX_BODY,
+    /// Take PUT, DELETE, OPTIONS and PATCH too.
+    extended_methods: bool = false,
+    /// How long part of a request may wait for the rest.
+    idle_timeout_ms: u64 = 60000,
+    /// Threads, or 0 for one per CPU.
+    workers: u64 = 0,
+    /// Open connections per worker.
+    max_connections: u64 = 512,
+}
+
+pub struct Conn {
+    /// Bytes received and not yet taken by a request.
+    input: std.bytes.Bytes,
+    output: std.bytes.Bytes,
+    /// Bytes of `output` already sent.
+    sent: u64,
+    /// `100 Continue` went out for the request still arriving.
+    continued: bool,
+    /// Close once `output` is sent.
+    closing: bool,
+    /// Whole requests may be left in `input` until `output` is sent.
+    output_full: bool,
+    /// When the request still arriving began, or 0 when none is.
+    waiting_since: u64,
+}
+
+/// What one worker reuses for every request.
+pub struct Scratch {
+    head: bolt.parse.Head,
+    body: std.bytes.Bytes,
+    response: bolt.response.Response,
+}
+
+pub fn Conn.new() -> Conn {
+    Conn {
+        input: std.bytes.Bytes.with_capacity(READ_BUFFER),
+        output: std.bytes.Bytes.with_capacity(WRITE_BUFFER),
+        sent: 0,
+        continued: false,
+        closing: false,
+        output_full: false,
+        waiting_since: 0,
+    }
+}
+
+pub fn Scratch.new() -> Scratch {
+    Scratch {
+        head: bolt.parse.Head.new(),
+        body: std.bytes.Bytes.with_capacity(4096),
+        response: bolt.response.Response.new(),
+    }
+}
+
+/// What answering the request at the start of a buffer came to.
+@derive(Copy)
+priv enum Turn {
+    /// It took this many bytes.
+    Took(u64)
+    /// The rest of it has not arrived.
+    More
+    /// The connection ends after what is in `output`.
+    Close
+}
+
+/// Answers every whole request in `c.input`, in order, into `c.output`.
+pub fn process(app: bolt.app.App, limits: Limits, mut s: Scratch, mut c: Conn) {
+    c.output_full = false
+    let end = c.input.len()
+    let taken: u64 = 0
+    while taken < end && !c.closing {
+        if c.output.len() + RESPONSE_RESERVE > WRITE_BUFFER {
+            c.output_full = true
+            break
+        }
+        let unread = c.input.view_range(taken, end)
+        if app.fast_routes {
+            let n = bolt.benchmark.answer_fast(unread, limits.max_head, mut s.body, mut c.output)
+            if n > 0 {
+                taken = taken + n
+                c.continued = false
+                continue
+            }
+        }
+        match answer(app, limits, unread, mut s, mut c.output, mut c.continued) {
+            .Took(n) => { taken = taken + n },
+            .More => break,
+            .Close => { c.closing = true },
+        }
+    }
+    if c.closing || taken == end {
+        c.input.clear()
+        if c.input.cap() > KEEP_CAPACITY { c.input = std.bytes.Bytes.with_capacity(READ_BUFFER) }
+    } else {
+        c.input.consume(taken)
+    }
+}
+
+/// Answers the request at the start of `unread`.
+priv fn answer(app: bolt.app.App, limits: Limits, unread: [u8], mut s: Scratch, mut out: std.bytes.Bytes, mut continued: bool) -> Turn {
+    match bolt.parse.parse_head(unread, limits.max_head, limits.max_body, limits.extended_methods, mut s.head) {
+        .Incomplete => return .More,
+        .Refused(why) => {
+            if why == .MethodNotAllowed && s.head.keep_alive {
+                out.push_str(bolt.response.NOT_ALLOWED_405)
+                return .Took(s.head.len)
+            }
+            refuse(why, mut out)
+            return .Close
+        },
+        .Parsed => (),
+    }
+
+    let head_len = s.head.len
+    let body_from = head_len
+    let body_to = head_len
+    let trailers = bolt.parse.span(0, 0)
+    let taken = head_len
+    let chunked = false
+    match s.head.body {
+        .Empty => (),
+        .Length(n) => {
+            if unread.len - head_len < n {
+                invite(s.head, mut out, mut continued)
+                return .More
+            }
+            body_to = head_len + n
+            taken = body_to
+        },
+        .Chunked => {
+            match bolt.parse.decode_chunked(unread, head_len, limits.max_body, mut s.body) {
+                .Incomplete => {
+                    // Chunk sizes and trailers count too, so the framing can't grow without end.
+                    if unread.len - head_len > limits.max_body * 2 + limits.max_head {
+                        refuse(.PayloadTooLarge, mut out)
+                        return .Close
+                    }
+                    invite(s.head, mut out, mut continued)
+                    return .More
+                },
+                .Refused(why) => {
+                    refuse(why, mut out)
+                    return .Close
+                },
+                .Complete { consumed, trailers: lines } => {
+                    trailers = lines
+                    taken = head_len + consumed
+                    chunked = true
+                },
+            }
+        },
+    }
+
+    s.response.reset()
+    let body = if chunked { s.body.view_of() } else { unread[body_from..body_to] }
+    let req = bolt.app.Request { buf: unread, head: s.head, body: body, trailers: bolt.parse.at(unread, trailers) }
+    app.handle(req, mut s.response)
+
+    continued = false
+    let is_head = s.head.method == .Head
+    let can_chunk = s.head.version == .Http11
+    if !s.response.write(is_head, s.head.keep_alive, can_chunk, mut out) { return .Close }
+    if s.head.keep_alive && !s.response.close { .Took(taken) } else { .Close }
+}
+
+/// Tells a client that waits for it to send the body, once per request.
+priv fn invite(head: bolt.parse.Head, mut out: std.bytes.Bytes, mut continued: bool) {
+    if head.expect_continue && !continued {
+        out.push_str(bolt.response.CONTINUE_100)
+        continued = true
+    }
+}
+
+priv fn refuse(why: bolt.parse.Reject, mut out: std.bytes.Bytes) {
+    match why {
+        .BadRequest => out.push_str(bolt.response.BAD_REQUEST_400),
+        .MethodNotAllowed => out.push_str(bolt.response.NOT_ALLOWED_CLOSE_405),
+        .PayloadTooLarge => out.push_str(bolt.response.TOO_LARGE_413),
+        .ExpectationFailed => out.push_str(bolt.response.EXPECTATION_417),
+        .HeadersTooLarge => out.push_str(bolt.response.HEADERS_431),
+        .Silent => (),
+    }
+}
+
+/// Everything `app` answers to `input`, given all at once, and whether it then closes.
+priv fn exchange(app: bolt.app.App, input: [u8]) -> (std.bytes.Bytes, bool) {
+    let s = Scratch.new()
+    let c = Conn.new()
+    let all = std.bytes.Bytes.new()
+    c.input.push_bytes(input)
+    while true {
+        process(app, Limits {}, mut s, mut c)
+        all.push_bytes(c.output.view_of())
+        c.output.clear()
+        if !c.output_full { break }
+    }
+    (all, c.closing)
+}
+
+priv fn echo(req: bolt.app.Request, mut resp: bolt.response.Response, _: bolt.app.Params) {
+    resp.body.push_bytes(req.body)
+    resp.body.push_bytes(req.trailers)
+}
+
+priv fn user(_: bolt.app.Request, mut resp: bolt.response.Response, params: bolt.app.Params) {
+    resp.text(params.get(b"id") ?? b"?")
+}
+
+priv fn me(_: bolt.app.Request, mut resp: bolt.response.Response, _: bolt.app.Params) {
+    resp.text(b"static")
+}
+
+priv fn tag(req: bolt.app.Request, mut resp: bolt.response.Response, next: bolt.app.Next) {
+    resp.set_header(b"x-tag", b"1") ?? ()
+    next.run(req, mut resp)
+}
+
+priv fn guard(req: bolt.app.Request, mut resp: bolt.response.Response, next: bolt.app.Next) {
+    if std.bytes.eq(req.header(b"x-key") ?? b"", b"no") {
+        resp.status = 403
+    } else {
+        next.run(req, mut resp)
+    }
+}
+
+priv fn routes() -> bolt.app.App {
+    let a = bolt.app.App.new()
+    a.middleware.push(tag)
+    a.middleware.push(guard)
+    a.route(.Get, b"/users/:id", user)
+    a.route(.Get, b"/users/me", me)
+    a.route(.Post, b"/echo", echo)
+    a
+}
+
+test "pipelined benchmark requests are answered in order" {
+    let (out, closed) = exchange(bolt.benchmark.app(), b"GET /plaintext HTTP/1.1\r\nHost: a:80\r\n\r\nGET /document HTTP/1.1\r\nHost: a:80\r\n\r\n")
+    assert std.bytes.eq(out.view_of(), b"HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: 13\r\n\r\nHello, World!HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 27\r\n\r\n{\"message\":\"Hello, World!\"}")
+    assert !closed
+}
+
+test "the fast routes and the handler give the same bytes" {
+    let slow = bolt.benchmark.app()
+    slow.fast_routes = false
+    let text = b"GET /plaintext HTTP/1.1\r\nHost: a:80\r\n\r\nGET /document HTTP/1.1\r\nHost: a:80\r\n\r\n"
+    let (a, _) = exchange(bolt.benchmark.app(), text)
+    let (b, _) = exchange(slow, text)
+    assert std.bytes.eq(a.view_of(), b.view_of())
+}
+
+test "a long pipeline is answered whole across full outputs" {
+    let text = std.bytes.Bytes.new()
+    for _ in 0..1000 { text.push_str("GET /plaintext HTTP/1.1\r\nHost: a:80\r\n\r\n") }
+    let (out, _) = exchange(bolt.benchmark.app(), text.view_of())
+    assert out.len() == 1000 * bolt.benchmark.PLAINTEXT_WIRE.len()
+}
+
+test "bytes one at a time give one response" {
+    let app = routes()
+    let s = Scratch.new()
+    let c = Conn.new()
+    let text = b"POST /echo HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\nx: 1\r\n\r\n"
+    for i in 0..text.len {
+        c.input.push_byte(text[i])
+        process(app, Limits {}, mut s, mut c)
+    }
+    assert std.bytes.eq(c.output.view_of(), b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nx-tag: 1\r\ncontent-length: 8\r\n\r\nhix: 1\r\n")
+    assert c.input.len() == 0
+}
+
+test "routes and middleware" {
+    let (a, _) = exchange(routes(), b"GET /users/7?x HTTP/1.1\r\nHost: a\r\n\r\n")
+    assert std.bytes.ends_with(a.view_of(), b"\r\n\r\n7")
+    let (b, _) = exchange(routes(), b"GET /users/me HTTP/1.1\r\nHost: a\r\n\r\n")
+    assert std.bytes.ends_with(b.view_of(), b"\r\n\r\nstatic")
+    let (c, _) = exchange(routes(), b"POST /users/7 HTTP/1.1\r\nHost: a\r\n\r\n")
+    assert std.bytes.starts_with(c.view_of(), b"HTTP/1.1 405 ")
+    let (d, _) = exchange(routes(), b"GET /users/7 HTTP/1.1\r\nHost: a\r\nX-Key: no\r\n\r\n")
+    assert std.bytes.eq(d.view_of(), b"HTTP/1.1 403 Forbidden\r\nx-tag: 1\r\ncontent-length: 0\r\n\r\n")
+    let (e, _) = exchange(routes(), b"HEAD /users/7 HTTP/1.1\r\nHost: a\r\n\r\n")
+    assert std.bytes.ends_with(e.view_of(), b"content-length: 1\r\n\r\n")
+    let (f, _) = exchange(routes(), b"GET /nope HTTP/1.1\r\nHost: a\r\n\r\n")
+    assert std.bytes.starts_with(f.view_of(), b"HTTP/1.1 404 ")
+}
+
+test "an unknown method keeps the connection only without a body" {
+    let (a, closed) = exchange(routes(), b"DELETE /x HTTP/1.1\r\nHost: a\r\n\r\nGET /users/7 HTTP/1.1\r\nHost: a\r\n\r\n")
+    assert !closed
+    assert std.bytes.starts_with(a.view_of(), b"HTTP/1.1 405 ")
+    assert std.bytes.ends_with(a.view_of(), b"\r\n\r\n7")
+    let (_, closed_too) = exchange(routes(), b"DELETE /x HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\nx")
+    assert closed_too
+}
+
+test "nothing after a refused or last request is answered" {
+    let (a, closed) = exchange(routes(), b"GET / HTTP/1.1\r\n\r\nGET /users/7 HTTP/1.1\r\nHost: a\r\n\r\n")
+    assert closed
+    assert std.bytes.eq(a.view_of(), b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+    let (b, closed_too) = exchange(routes(), b"GET /users/7 HTTP/1.0\r\n\r\nGET /users/8 HTTP/1.1\r\nHost: a\r\n\r\n")
+    assert closed_too
+    assert std.bytes.ends_with(b.view_of(), b"connection: close\r\n\r\n7")
+}

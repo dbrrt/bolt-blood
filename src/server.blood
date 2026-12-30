@@ -1,0 +1,312 @@
+/// The sockets: one readiness queue (kqueue on macOS, epoll on Linux) and one thread per worker.
+///
+/// Worker 0 owns the listener. It deals accepted connections out 32 at a time, as Bolt does, by
+/// writing each descriptor to the inbox of the worker that gets it. A connection then stays with
+/// its worker, so no connection state is shared.
+namespace bolt.server
+
+priv const LISTENER: u64 = 9223372036854775808
+priv const INBOX: u64 = 9223372036854775809
+
+/// Connections in a row that go to one worker.
+priv const DEAL: u64 = 32
+
+priv const NS_PER_MS: u64 = 1000000
+
+/// What one socket call did.
+@derive(Copy)
+priv enum Step {
+    Moved(u64)
+    Blocked
+    Ended
+}
+
+/// A connection and its descriptor, or `-1` for a free slot. Buffers stay with the slot.
+priv struct Slot { fd: i32, conn: bolt.conn.Conn, writing: bool }
+
+priv struct Worker {
+    id: u64,
+    slots: Vec<Slot>,
+    free: Vec<u64>,
+    scratch: bolt.conn.Scratch,
+    /// Connections that hold part of a request.
+    waiting: u64,
+}
+
+priv fn step_of(err: std.sys.IoError) -> Step {
+    match err.kind {
+        .WouldBlock => .Blocked,
+        .Other(code) => if code == std.os.EINTR { .Blocked } else { .Ended },
+        _ => .Ended,
+    }
+}
+
+priv fn close_fd(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+priv fn receive(fd: i32, mut into: std.bytes.Bytes) -> Step needs { std.sys.Net } {
+    let room = into.cap() - into.len()
+    let want = if room >= 4096 { room } else { bolt.conn.READ_BUFFER }
+    let f = std.os.from_raw(fd)
+    let got: Step = try {
+        let n = std.sys.Net.recv_upto(f, mut into, want)?
+        if n == 0 { .Ended } else { .Moved(n) }
+    } catch { err => step_of(err) }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+priv fn transmit(fd: i32, out: std.bytes.Bytes, from: u64) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let put: Step = try {
+        .Moved(std.sys.Net.send_from(f, out, from)?)
+    } catch { err => step_of(err) }
+    let _ = std.os.into_raw(move f)
+    put
+}
+
+priv fn watch(mut poll: std.sys.Poller, fd: i32, token: u64, flag: std.sys.InterestFlag) -> bool needs { std.sys.Poll } {
+    try {
+        std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: token }, std.sys.Interest.of(flag))?
+        true
+    } catch { _ => false }
+}
+
+priv fn rewatch(mut poll: std.sys.Poller, fd: i32, token: u64, flag: std.sys.InterestFlag) -> bool needs { std.sys.Poll } {
+    try {
+        std.sys.Poll.modify(mut poll, fd, std.sys.Token { raw: token }, std.sys.Interest.of(flag))?
+        true
+    } catch { _ => false }
+}
+
+/// Takes connection `fd` into a slot, or closes it when the worker is full.
+priv fn adopt(mut w: Worker, mut poll: std.sys.Poller, fd: i32, limits: bolt.conn.Limits) needs { std.sys.Net, std.sys.Poll } {
+    let slot = if w.free.len() > 0 {
+        w.free.pop() ?? 0
+    } else if w.slots.len() < limits.max_connections {
+        w.slots.push(Slot { fd: -1, conn: bolt.conn.Conn.new(), writing: false })
+        w.slots.len() - 1
+    } else {
+        close_fd(fd)
+        return
+    }
+    if watch(mut poll, fd, slot, .Readable) {
+        w.slots[slot].fd = fd
+    } else {
+        w.free.push(slot)
+        close_fd(fd)
+    }
+}
+
+/// Closes the connection in `slot` and empties it for the next.
+priv fn drop_slot(mut w: Worker, mut poll: std.sys.Poller, slot: u64) needs { std.sys.Net, std.sys.Poll } {
+    let fd = w.slots[slot].fd
+    if w.slots[slot].conn.waiting_since != 0 { w.waiting = w.waiting - 1 }
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+    close_fd(fd)
+    w.slots[slot] = Slot { fd: -1, conn: bolt.conn.Conn.new(), writing: false }
+    w.free.push(slot)
+}
+
+/// Accepts until the backlog is empty and deals each connection to a worker.
+priv fn accept_all(mut w: Worker, mut poll: std.sys.Poller, listener: i32, inboxes: Vec<i32>, mut dealt: u64, limits: bolt.conn.Limits) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    while true {
+        let l = std.os.from_raw(listener)
+        let next: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(l)?) } catch { _ => .None }
+        let _ = std.os.into_raw(move l)
+        let .Some(client) = next else { return }
+        std.os.set_option(client, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, 1) ?? ()
+        let fd = std.os.into_raw(move client)
+        let target = (dealt / DEAL) % (inboxes.len() + 1)
+        dealt = dealt + 1
+        if target == w.id {
+            adopt(mut w, mut poll, fd, limits)
+        } else {
+            let note = std.bytes.Bytes.with_capacity(4)
+            note.push_u32_le(fd.to_u32())
+            // A full inbox means that worker is far behind, so the connection is refused.
+            let .Moved(_) = transmit(inboxes[target - 1], note, 0) else { close_fd(fd); continue }
+        }
+    }
+}
+
+/// Adopts every connection in this worker's inbox. Returns `false` once the inbox is closed.
+priv fn read_inbox(mut w: Worker, mut poll: std.sys.Poller, inbox: i32, mut notes: std.bytes.Bytes, limits: bolt.conn.Limits) -> bool needs { std.sys.Net, std.sys.Poll } {
+    match receive(inbox, mut notes) {
+        .Moved(_) => (),
+        .Blocked => return true,
+        .Ended => return false,
+    }
+    let at: u64 = 0
+    while at + 4 <= notes.len() {
+        adopt(mut w, mut poll, std.bytes.load_u32_le(notes.view_of(), at).to_i32(), limits)
+        at = at + 4
+    }
+    notes.consume(at)
+    true
+}
+
+/// Sends what `s` has to send. `.Moved` when all of it went.
+priv fn flush(mut s: Slot) -> Step needs { std.sys.Net } {
+    while s.conn.sent < s.conn.output.len() {
+        match transmit(s.fd, s.conn.output, s.conn.sent) {
+            .Moved(n) => { s.conn.sent = s.conn.sent + n },
+            .Blocked => return .Blocked,
+            .Ended => return .Ended,
+        }
+    }
+    s.conn.sent = 0
+    s.conn.output.clear()
+    .Moved(0)
+}
+
+/// Reads or writes on one ready connection. Returns whether it stays open.
+priv fn advance(app: bolt.app.App, limits: bolt.conn.Limits, mut scratch: bolt.conn.Scratch, mut s: Slot, mut poll: std.sys.Poller, token: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if !s.writing {
+        match receive(s.fd, mut s.conn.input) {
+            .Moved(_) => (),
+            .Blocked => return true,
+            .Ended => return false,
+        }
+        bolt.conn.process(app, limits, mut scratch, mut s.conn)
+    }
+    while true {
+        match flush(mut s) {
+            .Ended => return false,
+            .Blocked => {
+                // Reading stops until the peer takes its responses.
+                if s.writing { return true }
+                s.writing = true
+                return rewatch(mut poll, s.fd, token, .Writable)
+            },
+            .Moved(_) => (),
+        }
+        if s.conn.closing { return false }
+        if !s.conn.output_full { break }
+        bolt.conn.process(app, limits, mut scratch, mut s.conn)
+    }
+    if s.writing {
+        s.writing = false
+        return rewatch(mut poll, s.fd, token, .Readable)
+    }
+    true
+}
+
+/// Notes when a connection starts or stops holding part of a request.
+priv fn note_waiting(mut w: Worker, slot: u64) needs { std.sys.Clock } {
+    let since = w.slots[slot].conn.waiting_since
+    let partial = w.slots[slot].conn.input.len() > 0 || w.slots[slot].writing
+    if partial && since == 0 {
+        w.slots[slot].conn.waiting_since = std.num.max(std.sys.Clock.now(), 1)
+        w.waiting = w.waiting + 1
+    } else if !partial && since != 0 {
+        w.slots[slot].conn.waiting_since = 0
+        w.waiting = w.waiting - 1
+    }
+}
+
+/// Closes the connections whose request has been arriving for longer than the idle timeout.
+priv fn expire(mut w: Worker, mut poll: std.sys.Poller, limit_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    for i in 0..w.slots.len() {
+        let since = w.slots[i].conn.waiting_since
+        if w.slots[i].fd >= 0 && since != 0 && now > since && now - since > limit_ns {
+            drop_slot(mut w, mut poll, i)
+        }
+    }
+}
+
+/// Serves until this worker's inbox closes or its queue fails. It has a listener or an inbox, and
+/// `-1` for the other. The worker with the listener closes the inboxes when it ends, which ends
+/// the others.
+priv fn work(build: fn() -> bolt.app.App, limits: bolt.conn.Limits, id: u64, listener: i32, inbox: i32, inboxes: Vec<i32>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } {
+    defer {
+        if listener >= 0 {
+            for i in 0..inboxes.len() { close_fd(inboxes[i]) }
+        }
+    }
+    let opened: Option<std.sys.Poller> = try { .Some(std.sys.Poll.open()?) } catch { _ => .None }
+    let .Some(queue) = opened else { return }
+    let poll = queue
+    let app = build()
+    let w = Worker { id: id, slots: Vec.new(), free: Vec.new(), scratch: bolt.conn.Scratch.new(), waiting: 0 }
+    let notes = std.bytes.Bytes.with_capacity(4096)
+    let dealt: u64 = 0
+    let limit_ns = limits.idle_timeout_ms * NS_PER_MS
+    let last_sweep = std.sys.Clock.now()
+
+    let ok = if listener >= 0 {
+        watch(mut poll, listener, LISTENER, .Readable)
+    } else {
+        watch(mut poll, inbox, INBOX, .Readable)
+    }
+    let ready = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
+    let running = ok
+    while running {
+        // A timeout costs the kernel a timer, so there is one only while a request is arriving.
+        let timeout: Option<u64> = if w.waiting > 0 { .Some(std.num.min(limit_ns, 1000 * NS_PER_MS)) } else { .None }
+        let waited = try { let _ = std.sys.Poll.wait(mut poll, mut ready, timeout)?; true } catch { err => step_of(err) is .Blocked }
+        if !waited { break }
+        for i in 0..ready.len() {
+            let ev = ready[i]
+            if ev.token.raw == LISTENER {
+                accept_all(mut w, mut poll, listener, inboxes, mut dealt, limits)
+            } else if ev.token.raw == INBOX {
+                running = read_inbox(mut w, mut poll, inbox, mut notes, limits)
+            } else {
+                let slot = ev.token.raw
+                if w.slots[slot].fd < 0 { continue }
+                // A hangup may come with bytes still to read, so only a read says it is over.
+                if advance(app, limits, mut w.scratch, mut w.slots[slot], mut poll, slot) {
+                    note_waiting(mut w, slot)
+                } else {
+                    drop_slot(mut w, mut poll, slot)
+                }
+            }
+        }
+        if w.waiting > 0 {
+            let now = std.sys.Clock.now()
+            if now > last_sweep && now - last_sweep > std.num.min(limit_ns, 1000 * NS_PER_MS) {
+                last_sweep = now
+                expire(mut w, mut poll, limit_ns)
+            }
+        }
+    }
+    for i in 0..w.slots.len() {
+        if w.slots[i].fd >= 0 { close_fd(w.slots[i].fd) }
+    }
+    std.sys.Poll.close(mut poll) ?? ()
+}
+
+/// Listens on `addr` and serves. Each worker calls `build` for an `App` of its own. Returns only
+/// when listening fails or worker 0 can't go on.
+pub fn serve(addr: std.sys.SocketAddr, limits: bolt.conn.Limits, build: fn() -> bolt.app.App) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    let count = if limits.workers == 0 { std.os.cpu_count() } else { limits.workers }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 1024 })?
+    let raw = std.os.into_raw(move listener)
+    defer { close_fd(raw) }
+    let l = std.os.from_raw(raw)
+    let set = try { std.sys.Net.set_nonblocking(l, true)?; true } catch { _ => false }
+    let _ = std.os.into_raw(move l)
+    if !set { fail std.sys.io(std.sys.IoKind.Invalid, "listener") }
+
+    let writers: Vec<i32> = Vec.new()
+    let readers: Vec<i32> = Vec.new()
+    for _ in 1..count {
+        let (a, b) = std.sys.Unix.pair_nonblocking()?
+        writers.push(std.os.into_raw(move a))
+        readers.push(std.os.into_raw(move b))
+    }
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..count {
+            let from = if i == 0 { raw } else { -1 }
+            let inbox = if i == 0 { -1 } else { readers[i - 1] }
+            tasks.push_linear(fork { work(build, limits, i, from, inbox, writers) })
+        }
+        Vec.drain_with(move tasks) { move t => { std.tasks.Task.join_ok(move t); } }
+    }
+    for i in 0..readers.len() { close_fd(readers[i]) }
+}

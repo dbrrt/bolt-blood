@@ -1,0 +1,193 @@
+/// Requests as handlers see them, routes, and middleware.
+namespace bolt.app
+
+/// Most `:name` and `*name` parts one route may have.
+pub const MAX_PARAMS: u64 = 8
+
+/// One request. It borrows the connection's buffers, so a handler copies what it wants to keep.
+@derive(Copy)
+pub struct Request {
+    buf: view [u8],
+    head: view bolt.parse.Head,
+    body: view [u8],
+    /// The trailer lines of a chunked body, each ending in CRLF.
+    trailers: view [u8],
+}
+
+/// The parts of a path that a route's `:name` and `*name` matched.
+pub struct Params {
+    priv text: std.bytes.Bytes,
+    priv names: Vec<std.bytes.Span>,
+    priv values: Vec<std.bytes.Span>,
+}
+
+pub struct Route {
+    method: bolt.parse.Method,
+    pattern: Vec<u8>,
+    run: fn(Request, mut bolt.response.Response, Params) -> (),
+}
+
+/// The rest of the stack, as a middleware sees it: `next.run(req, mut resp)` goes on, and not
+/// calling it answers the request there.
+@derive(Copy)
+pub struct Next { app: view App, index: u64 }
+
+pub struct App {
+    /// Run in order, the first outermost.
+    middleware: Vec<fn(Request, mut bolt.response.Response, Next) -> ()>,
+    routes: Vec<Route>,
+    /// Answers what no route does.
+    fallback: Option<fn(Request, mut bolt.response.Response) -> ()>,
+    /// Answer the two benchmark requests before they reach the parser.
+    fast_routes: bool,
+}
+
+pub fn Request.target(r: Request) -> [u8] {
+    bolt.parse.at(r.buf, r.head.target)
+}
+
+/// The target without its query.
+pub fn Request.path(r: Request) -> [u8] {
+    let t = r.target()
+    t[0..std.bytes.find_byte(t, 0, t.len, '?')]
+}
+
+/// What follows the first `?`, empty when there is none.
+pub fn Request.query(r: Request) -> [u8] {
+    let t = r.target()
+    let mark = std.bytes.find_byte(t, 0, t.len, '?')
+    t[std.num.min(mark + 1, t.len)..t.len]
+}
+
+/// The first header called `name`, which is lowercase.
+pub fn Request.header(r: Request, name: [u8]) -> [u8] fails { std.NotFound } {
+    for i in 0..r.head.headers.len() {
+        let h = r.head.headers[i]
+        if bolt.parse.is_word(bolt.parse.at(r.buf, h.name), name) {
+            return bolt.parse.at(r.buf, h.value)
+        }
+    }
+    fail std.NotFound {}
+}
+
+pub fn Params.new() -> Params {
+    Params { text: std.bytes.Bytes.new(), names: Vec.new(), values: Vec.new() }
+}
+
+/// The part of the path that `name` matched, without its `:` or `*`.
+pub fn Params.get(p: Params, name: [u8]) -> [u8] fails { std.NotFound } {
+    for i in 0..p.names.len() {
+        if std.bytes.eq(p.text.view_span(p.names[i]), name) {
+            return p.text.view_span(p.values[i])
+        }
+    }
+    fail std.NotFound {}
+}
+
+pub fn App.new() -> App {
+    App { middleware: Vec.new(), routes: Vec.new(), fallback: .None, fast_routes: false }
+}
+
+pub fn App.route(mut a: App, method: bolt.parse.Method, pattern: [u8], run: fn(Request, mut bolt.response.Response, Params) -> ()) {
+    a.routes.push(Route { method: method, pattern: pattern.to_vec(), run: run })
+}
+
+/// Answers `req`: the middleware, then the route.
+pub fn App.handle(a: App, req: Request, mut resp: bolt.response.Response) {
+    if a.middleware.len() == 0 {
+        a.dispatch(req, mut resp)
+    } else {
+        let next = Next { app: a, index: 0 }
+        next.run(req, mut resp)
+    }
+}
+
+pub fn Next.run(n: Next, req: Request, mut resp: bolt.response.Response) {
+    if n.index == n.app.middleware.len() {
+        n.app.dispatch(req, mut resp)
+        return
+    }
+    let step = n.app.middleware[n.index]
+    let after = Next { app: n.app, index: n.index + 1 }
+    step(req, mut resp, after)
+}
+
+/// Runs the route for `req`. A route without parameters is found before one with them, whatever
+/// their order.
+priv fn App.dispatch(a: App, req: Request, mut resp: bolt.response.Response) {
+    let other_method = false
+    if a.routes.len() > 0 {
+        let path = req.path()
+        for pass in 0..2 {
+            for i in 0..a.routes.len() {
+                let pattern = a.routes[i].pattern.view_of()
+                if is_static(pattern) != (pass == 0) { continue }
+                let params = Params.new()
+                if !match_path(pattern, path, mut params) { continue }
+                let method = a.routes[i].method
+                if method == req.head.method || (method == .Get && req.head.method == .Head) {
+                    let run = a.routes[i].run
+                    run(req, mut resp, params)
+                    return
+                }
+                other_method = true
+            }
+        }
+    }
+    if other_method {
+        resp.status = 405
+        resp.set_header(b"allow", b"GET, HEAD, POST") ?? ()
+    } else if a.fallback is .Some(run) {
+        run(req, mut resp)
+    } else {
+        resp.not_found()
+    }
+}
+
+priv fn is_static(pattern: [u8]) -> bool {
+    std.bytes.find_any2(pattern, ':', '*') is .None
+}
+
+/// Whether `path` fits `pattern`, filling `params`. `:name` takes one segment and `*name` the rest
+/// of the path; neither matches nothing.
+pub fn match_path(pattern: [u8], path: [u8], mut params: Params) -> bool {
+    if is_static(pattern) { return std.bytes.eq(pattern, path) }
+    params.text.clear()
+    params.names.clear()
+    params.values.clear()
+    params.text.push_bytes(pattern)
+    params.text.push_bytes(path)
+    let p: u64 = 0
+    let at: u64 = 0
+    while p < pattern.len {
+        let kind = pattern[p]
+        let begins = p > 0 && pattern[p - 1] == '/'
+        if begins && (kind == ':' || kind == '*') {
+            let name_end = std.bytes.find_byte(pattern, p, pattern.len, '/')
+            let value_end = if kind == '*' { path.len } else { std.bytes.find_byte(path, at, path.len, '/') }
+            if value_end == at || params.names.len() == MAX_PARAMS { return false }
+            params.names.push(bolt.parse.span(p + 1, name_end))
+            params.values.push(bolt.parse.span(pattern.len + at, pattern.len + value_end))
+            p = name_end
+            at = value_end
+        } else {
+            if at == path.len || path[at] != kind { return false }
+            p = p + 1
+            at = at + 1
+        }
+    }
+    at == path.len
+}
+
+test "patterns match whole paths" {
+    let p = Params.new()
+    assert match_path(b"/users/:id/posts/:post", b"/users/42/posts/7", mut p)
+    assert std.bytes.eq(p.get(b"id") ?? b"", b"42")
+    assert std.bytes.eq(p.get(b"post") ?? b"", b"7")
+    assert std.bytes.eq(p.get(b"nope") ?? b"absent", b"absent")
+    assert !match_path(b"/users/:id", b"/users/", mut p)
+    assert !match_path(b"/users/:id", b"/users/1/", mut p)
+    assert !match_path(b"/users/:id", b"/users", mut p)
+    assert match_path(b"/files/*rest", b"/files/a/b.txt", mut p)
+    assert std.bytes.eq(p.get(b"rest") ?? b"", b"a/b.txt")
+}
